@@ -20,7 +20,7 @@ struct
 #endif 
 EdgeDebugData
 {
-    uint    flags; uint _padFlags0; uint _padFlags1; uint _padFlags2; // 16B (nice header)
+    uint    flags; uint adjNormalSource; uint _padFlags1; uint _padFlags2; // 16B (nice header); adjNormalSource: 1 = GS adjacency, 0 = faceNormal2 estimate
     float4  edgeCoordinates[3];                   // 48B  //encodes start and end  coords for each intersecting edge
     float4  triangleCoordinates[3];               // 48B (store xyz, w=0/1)
     float   coverageValue;                        // 16B total
@@ -47,6 +47,12 @@ EdgeDebugData
 	float4  depthDeltas0; 					      // 16B
 	float4  depthDeltas1;                         // 16B
 	float4  depthDeltas2;                         // 16B
+	float4  vertexNormalsVS[3];                   // 48B  xyz = view-space vertex normal (as stored), w = dot(normalize(n), V)
+	float4  faceNormalVS;                         // 16B  xyz = view-space face normal (as stored),   w = dot(normalize(n), V)
+	float4  adjFaceNormalsVS[3];                  // 48B  [i] = face across edge i (v_i -> v_i+1), xyz = view space, w = dot(normalize(n), V)
+	float4  viewVectorVS;                         // 16B  xyz = V = -normalize(posView) (fragment -> eye), w = |posView| (distance to eye)
+	float4  rangeData;                            // 16B  x = R (view units), y = range NDC min, z = range NDC max
+	float4  extentData;                           // 16B  x = extent NDC min, y = extent NDC max, z = NDC depth (unmerged)
 };
 
 struct  
@@ -76,9 +82,16 @@ struct
       float2    resolution;          // 8   (264)
 
 	  uint2     debugPixel;          // 8   (272)
-      float     _pad[54];            // 62 * 4 = 248  -> total = 512 bytes
+      float4x4  normalMatrix;        // 64  (336)  inverse-transpose of viewMatrix (world -> view for normals)
+      float4x4  projNormalMatrix;    // 64  (400)  inverse-transpose of the upper 3x3 of projMatrix (view -> clip xyz for normals)
+      float     rangeScale;          // 4   (404)  scales the range spread (NDC offset) before the occlusion tests
+      float     rangeBias;           // 4   (408)  absolute NDC margin added to the range
+      float     rangeHeatLogMin;     // 4   (412)  range heat map: log10 of the spread mapped to the cold end
+      float     rangeHeatLogMax;     // 4   (416)  range heat map: log10 of the spread mapped to the hot end
+      uint      rangeHeatLinear;     // 4   (420)  range heat map: 1 = linear scale between the two bounds, 0 = log scale
+      uint      rangeHeatBands;      // 4   (424)  range heat map: 1 = stepped colour bands, 0 = smooth ramp
+      float     _pad[16];            // 16 * 4 = 64 -> 488, alignas(256) pads to 512 bytes
   };
-#endif // COMMON_HLSL_DEFINES_H
 
 struct
 #if defined(__cplusplus)
@@ -92,13 +105,4 @@ struct
     float4 pad0;
 };
 
-
-
-
-
-
-
-
-
-
-
+#endif // COMMON_HLSL_DEFINES_H
