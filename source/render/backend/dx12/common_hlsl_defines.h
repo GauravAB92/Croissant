@@ -12,6 +12,9 @@ static const uint FLAG_DISCONTINUITY        = 1u << 1;
 static const uint FLAG_INTERSECTION         = 1u << 2;
 static const uint FLAG_CONSERVATIVE         = 1u << 3;
 static const uint FLAG_FALSE_INTERSECTION   = 1u << 4;
+static const uint FLAG_CLEARED_PREV         = 1u << 5;   // occlusion test 1: current surface hid the previous extent, stored offsets were cleared
+static const uint FLAG_OCCLUDED             = 1u << 6;   // occlusion test 2: previous surface hid the current extent, new offsets were rejected
+static const uint FLAG_DEPTH_TEST_PASSED    = 1u << 7;   // fragment depth <= stored depth
 
 
 struct
@@ -53,6 +56,7 @@ EdgeDebugData
 	float4  viewVectorVS;                         // 16B  xyz = V = -normalize(posView) (fragment -> eye), w = |posView| (distance to eye)
 	float4  rangeData;                            // 16B  x = R (view units), y = range NDC min, z = range NDC max
 	float4  extentData;                           // 16B  x = extent NDC min, y = extent NDC max, z = NDC depth (unmerged)
+	float4  occlusionData;                        // 16B  x = previous extent (before any clear), y = previous depth + Range (stored), z/w unused
 };
 
 struct  
@@ -90,7 +94,10 @@ struct
       float     rangeHeatLogMax;     // 4   (416)  range heat map: log10 of the spread mapped to the hot end
       uint      rangeHeatLinear;     // 4   (420)  range heat map: 1 = linear scale between the two bounds, 0 = log scale
       uint      rangeHeatBands;      // 4   (424)  range heat map: 1 = stepped colour bands, 0 = smooth ramp
-      float     _pad[16];            // 16 * 4 = 64 -> 488, alignas(256) pads to 512 bytes
+      uint      rangeHeatMode;       // 4   (428)  heat map pass: 0 = Range heat map, 1 = depth match map
+      float     depthMatchLogTol;    // 4   (432)  depth match map: log10 of the NDC tolerance counted as a match
+      uint      depthMatchFaceNormal;// 4   (436)  depth match map: 1 = P/Q from the face normal, 0 = from the interpolated vertex normal
+      float     _pad[13];            // 13 * 4 = 52 -> 488, alignas(256) pads to 512 bytes
   };
 
 struct
