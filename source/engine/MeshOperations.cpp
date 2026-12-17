@@ -1,10 +1,40 @@
 #include <engine/MeshOperations.h>
 #include <core/log.h>
+#include <cstring>
 ;
 
 
 namespace croissant
 {
+	namespace
+	{
+		// Bit-exact position key used to weld vertices that glTF/Assimp split at UV seams and hard edges.
+		struct PosKey
+		{
+			uint32_t x, y, z;
+			bool operator==(const PosKey& o) const noexcept { return x == o.x && y == o.y && z == o.z; }
+		};
+
+		struct PosKeyHash
+		{
+			size_t operator()(const PosKey& k) const noexcept
+			{
+				size_t h = k.x; h ^= k.y * 2654435761u; h ^= k.z * 2246822519u;
+				return h;
+			}
+		};
+
+		PosKey MakePosKey(const glm::vec3& p)
+		{
+			// +0.0f folds -0.0 into +0.0 so both spellings of zero weld together
+			const float x = p.x + 0.0f, y = p.y + 0.0f, z = p.z + 0.0f;
+			PosKey k;
+			std::memcpy(&k.x, &x, sizeof(float));
+			std::memcpy(&k.y, &y, sizeof(float));
+			std::memcpy(&k.z, &z, sizeof(float));
+			return k;
+		}
+	}
 
 	bool MeshOperations::GenerateHalfEdgeData(Mesh* outMesh)
 	{
@@ -20,9 +50,24 @@ namespace croissant
 		outMesh->faces.clear();
 		outMesh->faces.reserve(triangleCount);
 
+		// Topology is built on welded position IDs, not on vertex indices. Vertices duplicated only
+		// because their normal/UV differs (seams, hard edges) must still be twins, otherwise every
+		// seam edge becomes a false discontinuity. Rendering indices (he.vert) stay untouched.
+		std::vector<uint32_t> posId(outMesh->vertices.size());
+		{
+			std::unordered_map<PosKey, uint32_t, PosKeyHash> firstAtPos;
+			firstAtPos.reserve(outMesh->vertices.size());
+			for (uint32_t i = 0; i < (uint32_t)outMesh->vertices.size(); ++i)
+			{
+				posId[i] = firstAtPos.try_emplace(MakePosKey(outMesh->vertices[i].position), i).first->second;
+			}
+		}
+
 		// Map Edge to HalfEdgeInfo
 		std::unordered_map<EdgeKey, EdgeInfo, EdgeKeyHash> edgeMap;
 		edgeMap.reserve(outMesh->indices.size());
+		uint32_t inconsistentEdges = 0;
+		uint32_t nonManifoldEdges  = 0;
 
 
 		// For each triangle we create half-edges
@@ -67,11 +112,29 @@ namespace croissant
 			outMesh->halfEdges.push_back(he1);
 			outMesh->halfEdges.push_back(he2);
 
-			//Register edges and find twins
-			ProcessEdge(outMesh, edgeMap, v0, v1, face.halfEdges[0]);
-			ProcessEdge(outMesh, edgeMap, v1, v2, face.halfEdges[1]);
-			ProcessEdge(outMesh, edgeMap, v2, v0, face.halfEdges[2]);
+			//Register edges and find twins (on welded IDs)
+			const uint32_t heIdx[3] = { face.halfEdges[0], face.halfEdges[1], face.halfEdges[2] };
+			const uint32_t from[3]  = { posId[v0], posId[v1], posId[v2] };
+			const uint32_t to[3]    = { posId[v1], posId[v2], posId[v0] };
+			for (int e = 0; e < 3; ++e)
+			{
+				if (from[e] == to[e]) { continue; } // degenerate (collapsed) edge: leave as boundary
+				switch (ProcessEdge(outMesh, edgeMap, from[e], to[e], heIdx[e]))
+				{
+				case EdgeResult::Inconsistent: ++inconsistentEdges; break;
+				case EdgeResult::NonManifold:  ++nonManifoldEdges;  break;
+				default: break;
+				}
+			}
+		}
 
+		if (inconsistentEdges > 0)
+		{
+			logger::warning("MeshOperations::GenerateHalfEdgeData: %u edges with inconsistent winding; treated as discontinuities.", inconsistentEdges);
+		}
+		if (nonManifoldEdges > 0)
+		{
+			logger::warning("MeshOperations::GenerateHalfEdgeData: %u non-manifold edges (>2 faces); treated as discontinuities.", nonManifoldEdges);
 		}
 
 		return true;
@@ -124,7 +187,10 @@ namespace croissant
 		return true;
 	}
 
-	void MeshOperations::ProcessEdge(Mesh* outMesh, std::unordered_map<EdgeKey, EdgeInfo, EdgeKeyHash>& edgeMap, uint32_t fromVert, uint32_t toVert, uint32_t halfEdgeIdx)
+	// fromVert/toVert are welded position IDs. Entries are kept in the map after pairing so that a
+	// third face on the same edge is detected. Inconsistent-winding and non-manifold edges are
+	// deliberately left without twins (=> discontinuity) instead of being paired arbitrarily.
+	EdgeResult MeshOperations::ProcessEdge(Mesh* outMesh, std::unordered_map<EdgeKey, EdgeInfo, EdgeKeyHash>& edgeMap, uint32_t fromVert, uint32_t toVert, uint32_t halfEdgeIdx)
 	{
 		EdgeKey key(fromVert, toVert);
 		auto it = edgeMap.find(key);
@@ -134,29 +200,40 @@ namespace croissant
 			// First half-edge for this edge
 			EdgeInfo edgeInfo;
 			edgeInfo.halfEdgeIdx = halfEdgeIdx;
-			edgeInfo.fromVert = fromVert;
-			edgeMap[key] = edgeInfo;
+			edgeInfo.fromVert    = fromVert;
+			edgeMap.emplace(key, edgeInfo);
+			return EdgeResult::Opened;
 		}
-		else
+
+		EdgeInfo& existing = it->second;
+
+		if (existing.state == EdgeInfo::State::Bad)
 		{
-			// Found the twin half-edge
-			EdgeInfo& existing = it->second;
-			uint32_t twinHalfEdgeIdx = existing.halfEdgeIdx;
-
-			//Verify opposite direction
-			if (existing.fromVert != toVert)
-			{
-				logger::warning("MeshOperations::ProcessEdge: Inconsistent edge direction detected when processing half-edges.");
-				return;
-			}
-
-			// Set twin indices
-			outMesh->halfEdges[halfEdgeIdx].twin = twinHalfEdgeIdx;
-			outMesh->halfEdges[twinHalfEdgeIdx].twin = halfEdgeIdx;
-
-			// Remove from map as both half-edges are now processed
-			edgeMap.erase(it);
+			return EdgeResult::None; // already reported, stays a boundary
 		}
+
+		if (existing.state == EdgeInfo::State::Paired)
+		{
+			// Third face on this edge: unpair the first two, everything on this edge is a boundary
+			outMesh->halfEdges[existing.halfEdgeIdx].twin     = INVALID;
+			outMesh->halfEdges[existing.twinHalfEdgeIdx].twin = INVALID;
+			existing.state = EdgeInfo::State::Bad;
+			return EdgeResult::NonManifold;
+		}
+
+		//Verify opposite direction
+		if (existing.fromVert != toVert)
+		{
+			existing.state = EdgeInfo::State::Bad;
+			return EdgeResult::Inconsistent;
+		}
+
+		// Set twin indices
+		outMesh->halfEdges[halfEdgeIdx].twin          = existing.halfEdgeIdx;
+		outMesh->halfEdges[existing.halfEdgeIdx].twin = halfEdgeIdx;
+		existing.twinHalfEdgeIdx = halfEdgeIdx;
+		existing.state           = EdgeInfo::State::Paired;
+		return EdgeResult::Paired;
 	}
 
 	uint32_t GetOrCreateMidpoint(
@@ -353,8 +430,10 @@ namespace croissant
 							gridSlot = it->second;
 						}
 						else {
+							// Evaluate from the canonical (low -> high) endpoints so triangles on either side of a
+							// seam (different indices, same positions) produce bit-identical positions and weld.
 							uint32_t newIdx = (uint32_t)outMesh->vertices.size();
-							outMesh->vertices.push_back(LerpVertex(rowLeft, rowRight, tCol));
+							outMesh->vertices.push_back(LerpVertex(inMesh->vertices[eV0], inMesh->vertices[eV1], (float)step / (float)n));
 							edgeVertMap[key] = newIdx;
 							gridSlot = newIdx;
 						}

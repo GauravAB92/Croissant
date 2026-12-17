@@ -94,9 +94,14 @@ namespace croissant
 
 	// Helper structure to track half-edges for an edge
 	struct EdgeInfo {
-		uint32_t halfEdgeIdx;     // Index of one half-edge
-		uint32_t fromVert;        // Which vertex it goes FROM
+		enum class State : uint8_t { Open, Paired, Bad };
+		uint32_t halfEdgeIdx     = INVALID; // Index of the first half-edge
+		uint32_t twinHalfEdgeIdx = INVALID; // Index of the second half-edge once paired
+		uint32_t fromVert        = INVALID; // Which (welded) vertex the first half-edge goes FROM
+		State    state           = State::Open;
 	};
+
+	enum class EdgeResult { None, Opened, Paired, Inconsistent, NonManifold };
 
 
 	struct Mesh
@@ -124,7 +129,7 @@ namespace croissant
 
 		static bool GenerateHalfEdgeData(Mesh* outMesh);
 		static bool GenerateAdjacencyIndices(Mesh* outMesh);
-		static void ProcessEdge(Mesh* outMesh, std::unordered_map<EdgeKey, EdgeInfo, EdgeKeyHash>& edgeMap, uint32_t fromVert, uint32_t toVert, uint32_t halfEdgeIdx);
+		static EdgeResult ProcessEdge(Mesh* outMesh, std::unordered_map<EdgeKey, EdgeInfo, EdgeKeyHash>& edgeMap, uint32_t fromVert, uint32_t toVert, uint32_t halfEdgeIdx);
 		static bool MeshOperations::LinearSubdivide(const Mesh* inMesh, Mesh* outMesh, uint32_t level);
 		static bool MeshOperations::PlanarSubdivide(const Mesh* inMesh, Mesh* outMesh);
 

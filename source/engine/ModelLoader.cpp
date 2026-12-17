@@ -34,6 +34,7 @@ namespace croissant
 		{
 			logger::error("Assimp error: %s", m_Importer.GetErrorString());
 			isLoaded = false;
+			return;
 		}
 
 		isLoaded = true;
